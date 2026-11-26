@@ -35,8 +35,33 @@ def test_fill_handles_keeps_long_loops():
     np.testing.assert_array_equal(out, img)
 
 
+def test_fill_handles_min_loop_nodes():
+    """A one-voxel tunnel through a 4 x 4 x 3 block: its skeleton loop has fewer than
+    8 nodes, so only min_loop_nodes=4 fills it."""
+    img = np.zeros((8, 8, 7), dtype=np.uint16)
+    img[2:6, 2:6, 2:5] = 1
+    img[4, 4, :] = 0
+    assert handle_counts(img, 1)[1] == 1
+    assert handle_counts(fill_handles(img), 1)[1] == 1
+    out = fill_handles(img, min_loop_nodes=4)
+    assert handle_counts(out, 1)[1] == 0
+    assert np.all(out[img == 1] == 1)
+
+
+def test_fill_handles_keeps_other_cells_whole():
+    """A rod (label 2) across the hole, in its middle plane: a membrane would take it,
+    so the ring is cut instead and the rod stays whole."""
+    img = ring()
+    img[15:25, 20, 6] = 2
+    out = fill_handles(img)
+    assert handle_counts(out, 2)[1] == 0
+    assert np.all(out[img == 2] == 2)
+    assert components_per_label(out, 2)[2] == 1
+
+
 def test_fill_handles_cuts_threaded_cell():
-    """A rod (label 2) through the ring is cut, and the cells stay separated."""
+    """A rod (label 2) through the ring: a membrane would cut the rod, so the ring is
+    cut instead; both cells stay whole and separated."""
     img = ring((40, 40, 24))
     img[8:32, 8:32, 3:9] = 0
     img[8:32, 8:32, 9:15] = 1
@@ -45,7 +70,7 @@ def test_fill_handles_cuts_threaded_cell():
     out = fill_handles(img)
     assert handle_counts(out, 2)[1] == 0
     np.testing.assert_array_equal(nbmorph.separate_labels_box(out), out)
-    assert components_per_label(out, 2)[2] == 2
+    assert components_per_label(out, 2)[1:].tolist() == [1, 1]
 
 
 def test_tighten_loop_hugs_the_hole():

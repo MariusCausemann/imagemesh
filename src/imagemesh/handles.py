@@ -26,6 +26,9 @@ new handles, the handle cut.
    membranes are filled. If the membrane would create new handles (the loop is
    linked with another part of the cell), the handle is cut instead: the smallest
    cross-section of the cell normal to the loop that removes it is set to 0.
+   A membrane (with its fillet and the carving) or a cut that would break a cell,
+   any cell (a 6-connected piece of it, in a crop around the edit, removed whole or
+   split), is undone: a membrane is then replaced by a cut, a cut leaves the handle.
 Handles with loops longer than max_loop_length are left. With workers > 1, the
 windows are processed in a forkserver pool (numba's OpenMP layer is not fork-safe),
 with one numba thread per worker.
@@ -379,7 +382,9 @@ def _blocks(shape, core, halo):
         yield core_sl, _pad(core_sl, shape, halo)
 
 
-def _block_loops(blk, core_sl, sl, shape, labels, nlabels, max_loop_length, thickness):
+def _block_loops(
+    blk, core_sl, sl, shape, labels, nlabels, max_loop_length, thickness, min_loop_nodes=8
+):
     """Loops (global voxel coordinates) of the cells with handles in block blk = img[sl]
     (img of the given shape), with centre in its core, tightened, with their membranes
     as (label, loop, grid, slice, mask), and the loops that are too long as (label,
@@ -397,7 +402,7 @@ def _block_loops(blk, core_sl, sl, shape, labels, nlabels, max_loop_length, thic
     for lab in cand:
         m = blk == lab
         bb = _pad(ndi.find_objects(m.view(np.uint8))[0], m.shape, 1)
-        for loop in skeleton_loops(m[bb]):
+        for loop in skeleton_loops(m[bb], min_nodes=min_loop_nodes):
             centre = (loop.min(0) + loop.max(0)) / 2 + off + [s.start for s in bb]
             if not np.all((centre >= lo) & (centre < hi)):
                 continue
@@ -418,6 +423,26 @@ def _delta_chi(m, add):
     sl = _pad(ndi.find_objects(add.view(np.uint8))[0], m.shape, 2)
     m, add = m[sl], add[sl]
     return euler_per_label((m | add).view(np.uint8), 1)[1] - euler_per_label(m.view(np.uint8), 1)[1]
+
+
+def _breaks_a_cell(before, after):
+    """Whether an edit of a crop (before -> after) breaks a cell (label not 0): one of
+    its 6-connected pieces in the crop is removed whole, or what is left of it is in
+    more than one piece after. A conservative local test: pieces that are joined
+    outside the crop count as broken."""
+    for lab in fastremap.unique(before[before != after]):
+        if lab == 0:
+            continue
+        b, a = before == lab, after == lab
+        cb = cc3d.connected_components(b.view(np.uint8), connectivity=6)
+        ca = cc3d.connected_components(a.view(np.uint8), connectivity=6)
+        keep = b & a
+        if len(fastremap.unique(cb[keep])) < cb.max():
+            return True  # a piece removed whole
+        pairs = np.unique(np.stack([cb[keep], ca[keep]], 1), axis=0)
+        if len(np.unique(pairs[:, 0])) < len(pairs):
+            return True  # a piece split
+    return False
 
 
 def _apply_membrane(img, lab, gsl, box):
@@ -449,7 +474,10 @@ def _separate(img, lab, gsl, margin):
     return n
 
 
-def _cut_handle(img, lab, loop, width=1, pads=(20, 60), step=3):
+_CUT_PADS = (20, 60)
+
+
+def _cut_handle(img, lab, loop, width=1, pads=_CUT_PADS, step=3):
     """
     Cut the handle that loop runs around: at every step-th loop point, the connected
     cross-section of cell lab in a slab (thickness 2 * width + 1) normal to the loop is
@@ -576,7 +604,17 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
             ex,
             _block_loops,
             (
-                (img[sl], c, sl, img.shape, labels, nlabels, max_len, kw["thickness"])
+                (
+                    img[sl],
+                    c,
+                    sl,
+                    img.shape,
+                    labels,
+                    nlabels,
+                    max_len,
+                    kw["thickness"],
+                    kw["min_loop_nodes"],
+                )
                 for c, sl in jobs
             ),
             workers,
@@ -587,30 +625,48 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
     t_loops = time.time() - t - t_check
     t = time.time()
     touched, rejected, cuts, duplicates, unresolved = [], 0, 0, 0, []
+    break_rejected = 0  # membranes or cuts undone because they would break a cell
     applied = {}  # label -> membranes applied in this pass
     for lab, loop, grid, gsl, box in loops:
         # two loops can be tightened around the same tunnel
         if any(_shared(gsl, box, g, b) > box.sum() / 2 for g, b in applied.get(lab, [])):
             duplicates += 1
             continue
+        # everything the membrane, its fillet and the separation can change
+        reg = _pad(gsl, img.shape, 2 * kw["fillet_radius"] + 4)
+        before = img[reg].copy()
         taken = _apply_membrane(img, lab, gsl, box)
-        if not isinstance(taken, Counter):
-            if taken < 0:  # the membrane would create handles: cut the handle instead
-                cut = _cut_handle(img, lab, loop)
-                if cut is not None:
-                    cuts += 1
-                    touched.append(cut)
-                    fills.append((lab, loop, None, Counter()))
-                    continue
-                unresolved.append(lab)
-            rejected += 1
-            continue
-        applied.setdefault(lab, []).append((gsl, box))
-        if kw["fillet_radius"]:
-            taken["fillet"] = _fillet(img, lab, gsl, box, kw["fillet_radius"])
-        taken["separated"] = _separate(img, lab, gsl, kw["fillet_radius"] + 3)
-        touched.append(gsl)
-        fills.append((lab, loop, grid, taken))
+        if isinstance(taken, Counter):
+            if kw["fillet_radius"]:
+                taken["fillet"] = _fillet(img, lab, gsl, box, kw["fillet_radius"])
+            taken["separated"] = _separate(img, lab, gsl, kw["fillet_radius"] + 3)
+            if not _breaks_a_cell(before, img[reg]):
+                applied.setdefault(lab, []).append((gsl, box))
+                touched.append(gsl)
+                fills.append((lab, loop, grid, taken))
+                continue
+            img[reg] = before  # it would break a cell: try a cut instead
+            break_rejected += 1
+            taken = -1
+        if taken < 0:  # the membrane would create handles (or break a cell): cut instead
+            creg = _pad(
+                tuple(slice(a, b + 1) for a, b in zip(loop.min(0), loop.max(0))),
+                img.shape,
+                max(_CUT_PADS) + 1,
+            )
+            cbefore = img[creg].copy()
+            cut = _cut_handle(img, lab, loop)
+            if cut is not None and _breaks_a_cell(cbefore, img[creg]):
+                img[creg] = cbefore
+                break_rejected += 1
+                cut = None
+            if cut is not None:
+                cuts += 1
+                touched.append(cut)
+                fills.append((lab, loop, None, Counter()))
+                continue
+            unresolved.append(lab)
+        rejected += 1
     # overlapping membranes can enclose pockets; look for them around the membranes
     cavities = sum(
         _fill_local_cavities(img, lab, _pad(gsl, img.shape, 2 * kw["fillet_radius"] + 3))
@@ -622,6 +678,7 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
         f"{sum(r[2] for r in results):.1f}s in workers), applied {len(touched) - cuts}, "
         f"cut {cuts}, rejected {rejected}, {cavities} enclosed voxels filled "
         f"({time.time() - t:.1f}s)"
+        + (f", undone (would break a cell) {break_rejected}" if break_rejected else "")
         + (f", duplicates {duplicates}" if duplicates else "")
         + (f", too long: {too_long}" if too_long else "")
     )
@@ -637,6 +694,7 @@ def fill_handles(
     cleanup_rounds=2,
     workers=1,
     return_fills=False,
+    min_loop_nodes=8,
 ):
     """
     Remove the handles of all labels of img (0 is the background), see the module
@@ -650,13 +708,15 @@ def fill_handles(
         min_window: core size of the smallest windows.
         cleanup_rounds: passes removing small handles created by the last membranes.
         workers: number of processes for the windows.
+        min_loop_nodes: skeleton loops with fewer nodes (merged junction clusters count
+            as one) are left; 4 also finds the smallest tunnels, about one voxel wide.
     """
     img = img.copy()
     nlabels = int(img.max())
     cores = [min_window]
     while 4 * (cores[-1] // 2 - 4) < max_loop_length:
         cores.append(2 * cores[-1])
-    kw = dict(thickness=thickness, fillet_radius=fillet_radius)
+    kw = dict(thickness=thickness, fillet_radius=fillet_radius, min_loop_nodes=min_loop_nodes)
     fills = []
     ex = None
     if workers > 1:
