@@ -493,32 +493,72 @@ def _cut_handle(img, lab, loop, width=1, pads=_CUT_PADS, step=3):
     return None
 
 
+@numba.njit(cache=True)
+def _cross_section(m, c, t, width, limit):
+    """The connected part (26) around voxel c of mask m within width of the plane
+    through c normal to t (integers, any length): a flood from c, so that it costs
+    the size of the part and not of m. The distance is compared in integers, so
+    that a voxel exactly at distance width is always in. Returns the part's mask,
+    its bounding box (lo, hi) and its size; the size is -1 if the part reaches a
+    side of m, and -2 if it has limit voxels or more (the flood stops there)."""
+    n0, n1, n2 = m.shape
+    far = width * width * (t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+    seen = np.zeros(m.shape, np.bool_)
+    lo, hi = c.copy(), c.copy()
+    stack = [(c[0], c[1], c[2])]
+    seen[c[0], c[1], c[2]] = True
+    size = 0
+    while stack:
+        x, y, z = stack.pop()
+        size += 1
+        if size >= limit:
+            return seen, lo, hi, -2
+        if x == 0 or y == 0 or z == 0 or x == n0 - 1 or y == n1 - 1 or z == n2 - 1:
+            return seen, lo, hi, -1
+        lo[0], lo[1], lo[2] = min(lo[0], x), min(lo[1], y), min(lo[2], z)
+        hi[0], hi[1], hi[2] = max(hi[0], x), max(hi[1], y), max(hi[2], z)
+        for i in range(x - 1, x + 2):
+            for j in range(y - 1, y + 2):
+                for k in range(z - 1, z + 2):
+                    if seen[i, j, k] or not m[i, j, k]:
+                        continue
+                    d = (i - c[0]) * t[0] + (j - c[1]) * t[1] + (k - c[2]) * t[2]
+                    if d * d <= far:
+                        seen[i, j, k] = True
+                        stack.append((i, j, k))
+    return seen, lo, hi, size
+
+
 def _cut_handle_crop(img, lab, loop, width, pad, step):
     sl = _pad(tuple(slice(a, b + 1) for a, b in zip(loop.min(0), loop.max(0))), img.shape, pad)
     local = img[sl]
     m = local == lab
-    p = loop - [s.start for s in sl]
-    grid = np.moveaxis(np.indices(m.shape), 0, -1)
-    chi0 = euler_per_label(m.view(np.uint8), 1)[1]
-    best = None
+    p = np.ascontiguousarray(loop - [s.start for s in sl]).astype(np.int64)
+    best = None  # size, slice, mask of the smallest cross-section that cuts the handle
     for i in range(0, len(p), step):
-        tangent = (p[(i + 2) % len(p)] - p[i - 2]).astype(float)
-        tangent /= np.linalg.norm(tangent)
-        slab = m & (np.abs((grid - p[i]) @ tangent) <= width)
-        comp = cc3d.connected_components(slab.view(np.uint8), connectivity=26)
-        slab = comp == comp[tuple(p[i])]  # the cross-section around the loop point
-        if best is not None and slab.sum() >= best.sum():
+        tangent = p[(i + 2) % len(p)] - p[i - 2]
+        if not m[tuple(p[i])] or not tangent.any():
             continue
-        if np.any(slab[[0, -1]]) or np.any(slab[:, [0, -1]]) or np.any(slab[:, :, [0, -1]]):
-            continue  # reaches the crop boundary
+        # the cross-section around the loop point, if it is smaller than the best one
+        # and does not reach the crop boundary
+        limit = m.size + 1 if best is None else best[0]
+        slab, lo, hi, size = _cross_section(m, p[i], tangent, float(width), limit)
+        if size < 0:
+            continue
         inside = slab[tuple(p.T)]
         if np.count_nonzero(inside != np.roll(inside, 1)) != 2:
             continue
-        if euler_per_label((m & ~slab).view(np.uint8), 1)[1] > chi0:
-            best = slab
+        # chi is a sum of local terms: its change is exact on a crop around the cut
+        reg = _pad(tuple(slice(int(a), int(b) + 1) for a, b in zip(lo, hi)), m.shape, 2)
+        mr, cut = m[reg], slab[reg]
+        if (
+            euler_per_label((mr & ~cut).view(np.uint8), 1)[1]
+            > euler_per_label(mr.view(np.uint8), 1)[1]
+        ):
+            best = size, reg, cut.copy()
     if best is None:
         return None
-    local[best] = 0
+    local[best[1]][best[2]] = 0
     return sl
 
 
@@ -537,12 +577,15 @@ def _fillet(img, lab, gsl, box, radius):
 
 
 def _fill_local_cavities(img, lab, sl):
-    """Assign pockets of the complement of cell lab that are enclosed within sl."""
+    """Assign pockets of the complement of cell lab that are enclosed within sl and
+    are ECS only; a pocket that holds (part of) another cell is kept, so no cell is
+    painted over."""
     local = img[sl]
     comp = cc3d.connected_components((local != lab).view(np.uint8), connectivity=6)
     faces = [comp[[0, -1]], comp[:, [0, -1]], comp[:, :, [0, -1]]]
     border = fastremap.unique(np.concatenate([f.ravel() for f in faces]))
-    cav = (comp > 0) & ~np.isin(comp, border)
+    cells = fastremap.unique(comp[(local != 0) & (local != lab)])
+    cav = (comp > 0) & ~np.isin(comp, border) & ~np.isin(comp, cells)
     local[cav] = lab
     return int(cav.sum())
 

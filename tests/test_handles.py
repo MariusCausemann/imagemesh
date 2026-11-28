@@ -1,9 +1,12 @@
 """Tests for imagemesh.handles (handle removal)."""
 
+import cc3d
 import nbmorph
 import numpy as np
+from scipy import ndimage as ndi
 
 from imagemesh.handles import (
+    _cross_section,
     components_per_label,
     fill_handles,
     handle_counts,
@@ -102,3 +105,52 @@ def test_fill_handles_curved_sheet():
     added = (out == 1) & (img == 0)
     assert added.sum() < 2 * (hole & shell).sum()
     assert (added & ((z - 50) ** 2 + (x - 50) ** 2 > 36)).sum() < 0.1 * added.sum()
+
+
+def test_fill_local_cavities_keeps_enclosed_cells():
+    """An enclosed ECS pocket is filled; a pocket that holds another cell is kept."""
+    from imagemesh.handles import _fill_local_cavities
+
+    img = np.zeros((12, 12, 24), np.int32)
+    img[1:11, 1:11, 1:11] = 1
+    img[3:8, 3:8, 3:8] = 0  # ECS pocket: filled
+    img[1:11, 1:11, 13:23] = 1
+    img[3:8, 3:8, 15:20] = 0  # pocket with cell 2 inside: kept
+    img[5, 5, 17] = 2
+    out = img.copy()
+    n = _fill_local_cavities(out, 1, (slice(None),) * 3)
+    assert n == 125
+    assert (out[3:8, 3:8, 3:8] == 1).all()
+    assert (out[:, :, 12:] == img[:, :, 12:]).all()
+
+
+def test_cross_section_is_the_slab_component():
+    """The flood around a loop point finds the part of the slab that the connected
+    components of the whole slab give, and stops at a side of the mask and at the
+    size limit."""
+    rng = np.random.default_rng(0)
+    grid = np.moveaxis(np.indices((24, 24, 24)), 0, -1)
+    c = np.array([12, 12, 12])
+    inner = 0
+    for trial in range(60):
+        m = ndi.gaussian_filter(rng.standard_normal((24, 24, 24)), 2) > 0
+        if trial % 2:  # nothing at the sides: the part lies inside
+            m[:3] = m[-3:] = m[:, :3] = m[:, -3:] = m[:, :, :3] = m[:, :, -3:] = False
+        t = rng.integers(-4, 5, 3)  # also (1, 2, 2): voxels exactly at distance 1
+        if not m[tuple(c)] or not t.any():
+            continue
+        slab = m & (((grid - c) @ t) ** 2 <= t @ t)
+        comp = cc3d.connected_components(slab.view(np.uint8), connectivity=26)
+        want = comp == comp[tuple(c)]
+        at_side = any(want.take(i, axis=a).any() for a in range(3) for i in (0, -1))
+        got, lo, hi, size = _cross_section(m, c, t, 1.0, m.size + 1)
+        if at_side:
+            assert size == -1
+            continue
+        inner += 1
+        assert size == want.sum() and (got == want).all()
+        w = np.argwhere(want)
+        assert (lo == w.min(0)).all() and (hi == w.max(0)).all()
+        assert _cross_section(m, c, t, 1.0, size)[3] == -2
+        assert _cross_section(m, c, t, 1.0, size + 1)[3] == size
+    assert inner > 10
