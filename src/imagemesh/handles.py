@@ -8,7 +8,10 @@ new handles, the handle cut.
    (cc3d); chi < b0 means the cell has handles.
 2. Windows grow from core min_window (halo core / 2) by factors of two until they
    contain every loop up to max_loop_length (a closed curve of length L lies within
-   L / 4 of its bounding box centre). In each window the check is repeated, and
+   L / 4 of its bounding box centre); of the scales whose window is the whole image,
+   only the last one is run, and an image of at most two smallest windows per side
+   has that scale only (the loops shortest first). In each window the check is
+   repeated, and
    only the cells that fail it are skeletonized, cropped to the window. The minimum
    cycle basis of the skeleton graph gives one loop around each tunnel, running
    through the cell; a loop is handled by the window whose core contains its centre.
@@ -23,15 +26,18 @@ new handles, the handle cut.
    characteristic. A local closing (fillet) blends the membrane into the cell, the
    cells it now touches are carved back (nbmorph.separate_labels_box, the filled
    cell has priority) so that cells stay separated, and pockets enclosed by the
-   membranes are filled. If the membrane would create new handles (the loop is
-   linked with another part of the cell), the handle is cut instead: the smallest
-   cross-section of the cell normal to the loop that removes it is set to 0.
+   membranes are filled. If the membrane does not raise the Euler characteristic
+   (it would create as many handles as it closes, or more: the loop is linked with
+   another part of the cell, or the membrane touches the cell across edges), the
+   handle is cut instead: the smallest cross-section of the cell normal to the
+   loop, at any loop point, that removes it is set to 0.
    A membrane (with its fillet and the carving) or a cut that would break a cell,
    any cell (a 6-connected piece of it, in a crop around the edit, removed whole or
    split), is undone: a membrane is then replaced by a cut, a cut leaves the handle.
 Handles with loops longer than max_loop_length are left. With workers > 1, the
-windows are processed in a forkserver pool (numba's OpenMP layer is not fork-safe),
-with one numba thread per worker.
+windows of a pass with many of them are processed in a forkserver pool (numba's
+OpenMP layer is not fork-safe), with one numba thread per worker; the result does
+not depend on it.
 """
 
 import itertools
@@ -477,7 +483,7 @@ def _separate(img, lab, gsl, margin):
 _CUT_PADS = (20, 60)
 
 
-def _cut_handle(img, lab, loop, width=1, pads=_CUT_PADS, step=3):
+def _cut_handle(img, lab, loop, width=1, pads=_CUT_PADS, step=1):
     """
     Cut the handle that loop runs around: at every step-th loop point, the connected
     cross-section of cell lab in a slab (thickness 2 * width + 1) normal to the loop is
@@ -620,10 +626,14 @@ def _bounded_map(ex, fn, jobs, workers):
         yield pending.popleft().result()
 
 
+_POOL_WINDOWS = 16
+
+
 def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, known, workers, kw):
     """One pass with windows of core size `core` (halo core / 2), restricted to windows
     overlapping `regions` (if given) and to cells with more handles than `known`
     (label -> number of loops known to be too long); fills the loops up to max_len.
+    ex() gives the process pool (or None), for passes with many windows.
     Returns the slices of the applied membranes, the labels of the handles left
     unresolved (too long, or the membrane would create handles) and
     the number of loops dropped as duplicates, or None if no cell has handles."""
@@ -642,6 +652,8 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
         and (regions is None or any(_overlap(g, sl) for g in regions))
     ]
     t_check = time.time() - t
+    # a pool only for many windows: starting one takes longer than a few windows do
+    ex = ex() if len(jobs) >= _POOL_WINDOWS else None
     results = list(
         _bounded_map(
             ex,
@@ -664,6 +676,8 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
         )
     )
     loops = [lp for res in results for lp in res[0]]
+    if kw.get("sort"):
+        loops.sort(key=lambda lp: _loop_length(lp[1]))
     too_long = sorted(s for res in results for s in res[1] if s[1] > max_loop_length)
     t_loops = time.time() - t - t_check
     t = time.time()
@@ -688,27 +702,27 @@ def _pass(ex, img, nlabels, fills, core, max_len, max_loop_length, regions, know
                 touched.append(gsl)
                 fills.append((lab, loop, grid, taken))
                 continue
-            img[reg] = before  # it would break a cell: try a cut instead
+            img[reg] = before  # it would break a cell
             break_rejected += 1
-            taken = -1
-        if taken < 0:  # the membrane would create handles (or break a cell): cut instead
-            creg = _pad(
-                tuple(slice(a, b + 1) for a, b in zip(loop.min(0), loop.max(0))),
-                img.shape,
-                max(_CUT_PADS) + 1,
-            )
-            cbefore = img[creg].copy()
-            cut = _cut_handle(img, lab, loop)
-            if cut is not None and _breaks_a_cell(cbefore, img[creg]):
-                img[creg] = cbefore
-                break_rejected += 1
-                cut = None
-            if cut is not None:
-                cuts += 1
-                touched.append(cut)
-                fills.append((lab, loop, None, Counter()))
-                continue
-            unresolved.append(lab)
+        # the membrane does not raise chi (it would create as many handles as it
+        # closes, or more) or would break a cell: cut instead
+        creg = _pad(
+            tuple(slice(a, b + 1) for a, b in zip(loop.min(0), loop.max(0))),
+            img.shape,
+            max(_CUT_PADS) + 1,
+        )
+        cbefore = img[creg].copy()
+        cut = _cut_handle(img, lab, loop)
+        if cut is not None and _breaks_a_cell(cbefore, img[creg]):
+            img[creg] = cbefore
+            break_rejected += 1
+            cut = None
+        if cut is not None:
+            cuts += 1
+            touched.append(cut)
+            fills.append((lab, loop, None, Counter()))
+            continue
+        unresolved.append(lab)
         rejected += 1
     # overlapping membranes can enclose pockets; look for them around the membranes
     cavities = sum(
@@ -756,22 +770,36 @@ def fill_handles(
     """
     img = img.copy()
     nlabels = int(img.max())
+    kw = dict(thickness=thickness, fillet_radius=fillet_radius, min_loop_nodes=min_loop_nodes)
     cores = [min_window]
     while 4 * (cores[-1] // 2 - 4) < max_loop_length:
         cores.append(2 * cores[-1])
-    kw = dict(thickness=thickness, fillet_radius=fillet_radius, min_loop_nodes=min_loop_nodes)
+    # of the scales whose one window is the whole image, only the last one (with the
+    # longest loops): the others would look at the same window again. And an image
+    # of at most two smallest windows per side gets that scale only: its 8 windows
+    # (core + halo) cover it three times, and skeletonizing is most of the time.
+    # The loops are then taken shortest first, as the scales would
+    whole = [c for c in cores if c >= max(img.shape)]
+    small = max(img.shape) <= 2 * min_window
+    cores = ([] if small else [c for c in cores if c < max(img.shape)]) + whole[-1:]
+    kw["sort"] = small
     fills = []
-    ex = None
-    if workers > 1:
-        method = (
-            "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
-        )
-        ex = ProcessPoolExecutor(
-            workers,
-            mp_context=multiprocessing.get_context(method),
-            initializer=numba.set_num_threads,
-            initargs=(1,),
-        )
+    pool = []
+
+    def ex():  # the pool, started when a pass first needs it
+        if workers > 1 and not pool:
+            method = (
+                "forkserver" if "forkserver" in multiprocessing.get_all_start_methods() else "spawn"
+            )
+            pool.append(
+                ProcessPoolExecutor(
+                    workers,
+                    mp_context=multiprocessing.get_context(method),
+                    initializer=numba.set_num_threads,
+                    initargs=(1,),
+                )
+            )
+        return pool[0] if pool else None
 
     def run(core, regions, known):
         max_len = min(max_loop_length, 4 * (core // 2 - 4))  # loops centred in the core fit
@@ -807,6 +835,6 @@ def fill_handles(
                     break
                 touched = res[0]
     finally:
-        if ex is not None:
-            ex.shutdown()
+        if pool:
+            pool[0].shutdown()
     return (img, fills) if return_fills else img

@@ -154,3 +154,38 @@ def test_cross_section_is_the_slab_component():
         assert _cross_section(m, c, t, 1.0, size)[3] == -2
         assert _cross_section(m, c, t, 1.0, size + 1)[3] == size
     assert inner > 10
+
+
+def test_fill_handles_cuts_when_membrane_closes_nothing(monkeypatch):
+    """A membrane that leaves the Euler characteristic unchanged (it closes one
+    handle and opens another) is not applied; the handle is then cut, as when the
+    membrane would lower it."""
+    import imagemesh.handles as handles
+
+    monkeypatch.setattr(handles, "_apply_membrane", lambda *a: 0)
+    img = ring()
+    out = fill_handles(img)
+    assert handle_counts(out, 1)[1] == 0
+    assert components_per_label(out, 1)[1] == 1
+    assert (out == 1).sum() < (img == 1).sum()  # cut, not filled
+
+
+def test_cut_handle_looks_at_every_loop_point():
+    """A thick ring with a neck one voxel wide and three voxels long: only the slab
+    around the middle of the neck holds the neck alone, so that is the cut."""
+    from imagemesh.handles import _cut_handle
+
+    img = np.zeros((40, 40, 11), dtype=np.uint16)
+    img[6:34, 6:34, 3:8] = 1
+    img[11:29, 11:29, 3:8] = 0  # ring with a 5 x 5 cross-section, centre line at 8 and 31
+    img[19:22, 6:11, 3:8] = 0
+    img[19:22, 8, 5] = 1  # the neck, around (20, 8, 5)
+    sq = [(x, 8) for x in range(19, 32)] + [(31, y) for y in range(9, 32)]
+    sq += [(x, 31) for x in range(30, 7, -1)] + [(8, y) for y in range(30, 7, -1)]
+    sq += [(x, 8) for x in range(9, 19)]
+    loop = np.array([(x, y, 5) for x, y in sq])  # loop[1] is the middle of the neck
+    assert tuple(loop[1]) == (20, 8, 5) and np.all(img[tuple(loop.T)] == 1)
+    out = img.copy()
+    assert _cut_handle(out, 1, loop) is not None
+    assert np.argwhere(out != img).tolist() == [[19, 8, 5], [20, 8, 5], [21, 8, 5]]
+    assert handle_counts(out, 1)[1] == 0 and components_per_label(out, 1)[1] == 1
