@@ -81,8 +81,17 @@ def upsample(img, factor):
     return zoom(img, factor, order=0)
 
 
-def smooth(img, iterations, radius, labels=None):
+def smooth(img, iterations, radius, labels=None, reconnect=None, t=2, origin=(0, 0, 0)):
+    """Morphological opening and closing of all labels, or of the listed ones.
+
+    reconnect: length scale s (voxels) of a reconnect pass over the result, which joins
+        the cuts this smoothing made through cells (imagemesh.reconnect; t and origin are
+        its own). The smoothing is what cuts cells, so it carries its own repair rather
+        than leaving the caller to pair it with a separate operation and to keep the
+        image it started from. None (default) runs no pass.
+    """
     print(f"smoothing cells,  ({img.shape})")
+    before = img if reconnect is None else img.copy()
     if labels is None:
         img = nbmorph.smooth_labels_spherical(
             img, radius=radius, iterations=iterations, dilate_radius=radius
@@ -94,6 +103,10 @@ def smooth(img, iterations, radius, labels=None):
         orig_wo_vips = np.where(np.isin(img, labels), 0, img)
         # insert smoothed labeled cells in original (overwrite original)
         img = np.where(vipimg, vipimg, orig_wo_vips)
+    if reconnect is not None:
+        from imagemesh.reconnect import reconnect as reconnect_cuts
+
+        img = reconnect_cuts(before, img, s=reconnect, t=t, origin=origin)
     return img
 
 
